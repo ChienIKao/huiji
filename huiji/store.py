@@ -76,13 +76,25 @@ def _unique(path: Path) -> Path:
 
 
 class Store:
-    def __init__(self, meetings_dir: Path, trash_dir: Path, library_file: Path):
+    def __init__(self, meetings_dir: Path, trash_dir: Path, library_file: Path, extra_roots=None):
         self.root = meetings_dir
         self.trash = trash_dir
         self.library_file = library_file
+        self._extra_roots = extra_roots
         self.root.mkdir(parents=True, exist_ok=True)
         self._paths: dict[str, Path] = {}
         self._scan()
+
+    def _scan_roots(self) -> list[Path]:
+        roots = [self.root]
+        extra = self._extra_roots() if callable(self._extra_roots) else (self._extra_roots or [])
+        for r in extra:
+            if not r:
+                continue
+            p = Path(r)
+            if p not in roots and p.is_dir():
+                roots.append(p)
+        return roots
 
     # ---- 會議資料夾的位置 ----
     def _external(self) -> list[str]:
@@ -105,7 +117,13 @@ class Store:
 
     def _scan(self) -> None:
         paths: dict[str, Path] = {}
-        candidates = [d for d in self.root.iterdir() if d.is_dir()] + [Path(f) for f in self._external()]
+        candidates: list[Path] = []
+        for root in self._scan_roots():
+            try:
+                candidates.extend(d for d in root.iterdir() if d.is_dir())
+            except OSError:
+                continue
+        candidates.extend(Path(f) for f in self._external())
         for d in candidates:
             f = d / "meeting.json"
             try:
@@ -124,7 +142,8 @@ class Store:
         return path
 
     # ---- 建立 ----
-    def create(self, title: str = "", source: str = "record", mode: str = "both", parent: Path | None = None) -> dict:
+    def create(self, title: str = "", source: str = "record", mode: str = "both",
+               parent: Path | None = None, project: str = "", project_name: str = "") -> dict:
         now = datetime.now()
         mid = now.strftime("%Y%m%d-%H%M%S")
         while mid in self._paths:  # 同一秒建立兩場（例如一次匯入多個檔案）
@@ -149,6 +168,8 @@ class Store:
             "error": "",
             "source": source,
             "mode": mode,
+            "project": project,
+            "project_name": project_name,
             "template": "general",
             "speakers": {},
             "user_notes": "",
@@ -156,6 +177,18 @@ class Store:
         }
         self.save(meeting)
         return meeting
+
+    def move_folder(self, mid: str, target_parent: Path, project: str = "", project_name: str = "") -> dict:
+        """把既有會議搬到另一個專案／儲存資料夾，保留 id 與所有內容"""
+        cur = self.folder(mid)
+        target_parent = Path(target_parent)
+        target_parent.mkdir(parents=True, exist_ok=True)
+        if cur.parent.resolve() != target_parent.resolve():
+            dest = _unique(target_parent / cur.name)
+            shutil.move(str(cur), str(dest))
+            self._paths[mid] = dest
+            self._set_external(cur, dest)
+        return self.update(mid, project=project, project_name=project_name)
 
     def rename_folder(self, mid: str) -> bool:
         """資料夾名稱跟著標題改；檔案正在使用（例如正在播放）時改不了，下次啟動再試"""

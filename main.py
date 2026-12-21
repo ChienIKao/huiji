@@ -63,18 +63,29 @@ def main() -> None:
     port = server.start(api._folder, subtitles_of=api._subtitles)
     url = f"http://127.0.0.1:{port}/"
     window = webview.create_window("會記 Huiji", url, js_api=api, text_select=True,
-                                   width=1280, height=820, min_size=(900, 600), background_color="#202020")
+                                   width=1280, height=820, min_size=(900, 600), background_color="#1e1f22")
     api._attach(window, url)
 
     def on_closing():
         # 關閉視窗時還在錄音：先把檔案寫完，下次開啟會自動接著轉錄
+        api._closing = True
         if api._recorder:
             api.stop_recording(process=False)
         api.stop_meter()
         if api._mini:
-            api._mini.destroy()
+            api.close_mini(restore_main=False)
+
+    def on_minimized():
+        if api._settings.float_on_minimize and not api._mini and not api._closing:
+            api.show_mini(collapsed=True, stay_open=True, auto=True)
+
+    def on_restored():
+        if api._mini and api._mini_auto:
+            api.close_mini(restore_main=False)
 
     window.events.closing += on_closing
+    window.events.minimized += on_minimized
+    window.events.restored += on_restored
     # WebView2 資料夾要自己一個：用 pywebview 預設的資料夾會跟其他 pywebview 程式共用瀏覽器程序，
     # 套用到對方啟動時的螢幕縮放，畫面會變大、點擊位置也會偏掉
     webview.start(debug="--debug" in sys.argv, private_mode=False, storage_path=str(config.APP_DIR / "WebView2"))

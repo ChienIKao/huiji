@@ -32,6 +32,12 @@ class Settings:
     # 或 {"kind": "window", "hwnd": …, "title": …, "exe": …}
     screen_source: dict = field(default_factory=lambda: {"kind": "monitor", "index": 0})
     screen_fps: int = 15
+    default_save_dir: str = ""  # 預設儲存資料夾：空字串 = <data_dir>\meetings
+    projects: list = field(default_factory=list)  # [{"id", "name", "dir", "color"}]
+    active_project: str = ""  # 目前選中的專案 id，空字串 = 預設儲存資料夾
+    float_on_minimize: bool = False
+    float_exclude_capture: bool = True
+    float_pos: list | None = None
     check_updates: bool = True
     glossary: list = field(default_factory=list)
 
@@ -45,6 +51,21 @@ class Settings:
     @property
     def meetings_dir(self) -> Path:
         return Path(self.data_dir) / "meetings"
+
+    @property
+    def resolved_default_save_dir(self) -> Path:
+        return Path(self.default_save_dir) if self.default_save_dir.strip() else self.meetings_dir
+
+    def project_by_id(self, pid: str) -> dict | None:
+        if not pid:
+            return None
+        return next((p for p in self.projects if p.get("id") == pid), None)
+
+    def save_dir_for(self, project_id: str = "") -> Path:
+        proj = self.project_by_id(project_id)
+        if proj and str(proj.get("dir", "")).strip():
+            return Path(proj["dir"])
+        return self.resolved_default_save_dir
 
     @property
     def trash_dir(self) -> Path:

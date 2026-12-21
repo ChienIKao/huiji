@@ -3,6 +3,7 @@
 // ---------- 小工具 ----------
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const IS_MINI = new URLSearchParams(location.search).has("mini");
 const WEEK = "日一二三四五六";
 let api = null;
 
@@ -54,7 +55,11 @@ const S = {
   recording: null, // {id, elapsed, paused, levels}
   recMode: localStorage.getItem("recMode") || "both",
   recScreen: localStorage.getItem("recScreen") === "1",
-  recDir: localStorage.getItem("recDir") || "",
+  projects: [],
+  activeProject: "",
+  defaultSaveDir: "",
+  customDefaultSaveDir: "",
+  projectFilter: "",
   trEditing: false,
   videoSide: localStorage.getItem("videoSide") || "transcript",
   showCC: localStorage.getItem("showCC") === "1",
@@ -71,9 +76,46 @@ const hasMedia = () => !!(S.data && (S.data.has_audio || S.data.video));
 // 目前內容區顯示哪一種：影片分頁時是右側欄選的（逐字稿／摘要／詳細）
 const view = () => (S.tab === "video" ? S.videoSide : S.tab);
 
-// ---------- 會議列表 ----------
+// ---------- 專案與會議列表 ----------
+const PROJ_COLORS = ["#6db2a1", "#7f9cf5", "#e58bb8", "#f2a65a", "#9fd27a", "#c39bf0"];
+
+function applyProjectsState(p) {
+  if (!p) return;
+  S.projects = p.projects || [];
+  S.activeProject = p.active_project || "";
+  S.defaultSaveDir = p.default_save_dir || "";
+  if (p.custom_default_save_dir !== undefined) S.customDefaultSaveDir = p.custom_default_save_dir || "";
+  if (S.projectFilter && S.projectFilter !== "__default__" && !S.projects.some((x) => x.id === S.projectFilter)) {
+    S.projectFilter = "";
+  }
+  renderProjectFilter();
+  renderHomeProjects();
+}
+
+async function loadProjects() {
+  applyProjectsState(await api.get_projects());
+}
+
+function renderProjectFilter() {
+  const bar = $("#projectFilter");
+  if (!bar) return;
+  if (!S.projects.length) { bar.classList.add("hidden"); bar.innerHTML = ""; return; }
+  bar.classList.remove("hidden");
+  const pill = (id, label, color = "") =>
+    `<button class="proj-pill ${S.projectFilter === id ? "active" : ""}" data-proj="${esc(id)}">${color ? `<span class="proj-dot" style="background:${esc(color)}"></span>` : ""}${esc(label)}</button>`;
+  bar.innerHTML = pill("", "全部") + pill("__default__", "預設") + S.projects.map((p) => pill(p.id, p.name, p.color)).join("");
+}
+
+$("#projectFilter").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-proj]");
+  if (!b) return;
+  S.projectFilter = b.dataset.proj;
+  renderProjectFilter();
+  loadList();
+});
+
 async function loadList() {
-  S.meetings = await api.list_meetings(S.query);
+  S.meetings = await api.list_meetings(S.query, S.projectFilter);
   renderList();
 }
 
@@ -85,14 +127,20 @@ function statusText(m) {
   return "";
 }
 
+function projectTag(m) {
+  if (!m.project_label) return "";
+  const dot = m.project_color ? `<span class="proj-dot" style="background:${esc(m.project_color)}"></span>` : "";
+  return `<span class="proj-tag" title="${esc(m.project_label)}">${dot}${esc(m.project_label)}</span>`;
+}
+
 function renderList() {
   const ul = $("#meetingList");
   ul.innerHTML = S.meetings.map((m) => `
     <li data-id="${m.id}" class="${m.id === S.selected ? "active" : ""}">
       <div class="t">${esc(m.title)}</div>
-      <div class="s"><span>${m.date.slice(5).replace("-", "/")}</span>${statusText(m)}</div>
+      <div class="s"><span>${m.date.slice(5).replace("-", "/")}</span>${projectTag(m)}${statusText(m)}</div>
       <button class="row-more" data-more="${m.id}" title="更多"></button>
-    </li>`).join("") || `<li class="muted" style="cursor:default">${S.query ? "沒有符合的會議" : "還沒有會議"}</li>`;
+    </li>`).join("") || `<li class="muted" style="cursor:default">${S.query || S.projectFilter ? "沒有符合的會議" : "還沒有會議"}</li>`;
 }
 
 $("#meetingList").addEventListener("click", (e) => {
@@ -102,6 +150,7 @@ $("#meetingList").addEventListener("click", (e) => {
     const id = more.dataset.more;
     popMenu(more, [
       { label: "重新命名", fn: () => renameMeeting(id) },
+      { label: "移到專案…", disabled: S.recording?.id === id, fn: () => moveMeetingProject(id) },
       { label: "開啟檔案位置", fn: () => api.open_folder(id) },
       { sep: true },
       { label: "移到垃圾桶", danger: true, disabled: S.recording?.id === id, fn: () => deleteMeeting(id) },
@@ -111,6 +160,80 @@ $("#meetingList").addEventListener("click", (e) => {
   const li = e.target.closest("li[data-id]");
   if (li) select(li.dataset.id);
 });
+
+async function moveMeetingProject(id) {
+  const m = S.meetings.find((x) => x.id === id) || S.data?.meeting;
+  const cur = m?.project || "";
+  const opts = [`<option value="" ${!cur ? "selected" : ""}>預設資料夾（${esc(S.defaultSaveDir)}）</option>`]
+    .concat(S.projects.map((p) => `<option value="${esc(p.id)}" ${p.id === cur ? "selected" : ""}>${esc(p.name)}（${esc(p.dir)}）</option>`))
+    .join("");
+  openModal(`<h3>移到專案資料夾</h3>
+    <div class="row"><label class="lbl">選擇目標專案</label><select id="mvProjSel">${opts}</select>
+      <div class="help">會議資料夾會連同音檔、影片、逐字稿一起搬過去。</div></div>
+    <div class="actions"><button class="btn" data-close>取消</button><button class="btn primary" id="mvProjOk">移動</button></div>`);
+  $("#mvProjOk").onclick = async () => {
+    const pid = $("#mvProjSel").value;
+    closeModal();
+    await call("move_meeting_project", id, pid);
+    toast("已移動會議資料夾");
+    await loadList();
+    if (S.selected === id) await select(id, true);
+  };
+}
+
+function openProjectModal(existing = null, { setActiveDefault = true } = {}) {
+  return new Promise((resolve) => {
+    let color = existing?.color || PROJ_COLORS[S.projects.length % PROJ_COLORS.length];
+    let customDir = !!existing?.dir;
+    const baseDir = S.defaultSaveDir || "";
+    const suggestDir = (name) => {
+      const safe = String(name || "").replace(/[\\/:*?"<>|]/g, " ").trim();
+      return safe && baseDir ? `${baseDir.replace(/[\\/]$/, "")}\\${safe}` : baseDir;
+    };
+    openModal(`<h3>${existing ? "編輯專案" : "新增專案"}</h3>
+      <div class="row"><label class="lbl">專案名稱</label>
+        <input type="text" id="projName" value="${esc(existing?.name || "")}" placeholder="例如：產品週會、客戶 A"></div>
+      <div class="row"><label class="lbl">儲存資料夾</label>
+        <div class="input-row"><input type="text" id="projDir" value="${esc(existing?.dir || "")}" placeholder="${esc(baseDir)}"><button class="btn" id="projPickDir">選擇資料夾</button></div>
+        <div class="help">留空或照預設會自動在「預設儲存資料夾」下建立同名子資料夾，也可以指定任意位置。</div></div>
+      <div class="row"><label class="lbl">標籤顏色</label>
+        <div class="color-swatches" id="projColors">${PROJ_COLORS.map((c) =>
+          `<button type="button" class="color-swatch ${c === color ? "active" : ""}" data-c="${c}" style="background:${c}"></button>`).join("")}</div></div>
+      ${existing ? "" : `<div class="row"><label class="check"><input type="checkbox" id="projSetActive" ${setActiveDefault ? "checked" : ""}>建立後設為目前錄音專案</label></div>`}
+      <div class="actions"><button class="btn" id="projCancel">取消</button><button class="btn primary" id="projOk">儲存</button></div>`);
+    const nameIn = $("#projName");
+    const dirIn = $("#projDir");
+    nameIn.oninput = () => { if (!customDir) dirIn.value = suggestDir(nameIn.value); };
+    dirIn.oninput = () => { customDir = !!dirIn.value.trim(); };
+    $("#projPickDir").onclick = async () => {
+      const picked = await call("pick_folder", dirIn.value.trim() || baseDir);
+      if (picked) { dirIn.value = picked; customDir = true; }
+    };
+    $("#projColors").onclick = (e) => {
+      const b = e.target.closest("[data-c]");
+      if (!b) return;
+      color = b.dataset.c;
+      document.querySelectorAll("#projColors .color-swatch").forEach((el) => el.classList.toggle("active", el === b));
+    };
+    const done = (v) => { closeModal(); resolve(v); };
+    $("#projCancel").onclick = () => done(null);
+    $("#projOk").onclick = async () => {
+      const name = nameIn.value.trim();
+      if (!name) { nameIn.focus(); toast("請輸入專案名稱"); return; }
+      const res = await call("save_project", {
+        id: existing?.id || "",
+        name,
+        dir: dirIn.value.trim(),
+        color,
+        set_active: existing ? false : !!$("#projSetActive")?.checked,
+      });
+      applyProjectsState(res);
+      await loadList();
+      done(res);
+    };
+    nameIn.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) $("#projOk").click(); };
+  });
+}
 
 async function renameMeeting(id) {
   const m = S.meetings.find((x) => x.id === id) || S.data?.meeting;
@@ -575,6 +698,7 @@ $("#moreBtn").addEventListener("click", (e) => {
   const busy = BUSY.includes(S.data?.meeting.status);
   popMenu(e.currentTarget, [
     { label: "重新命名", fn: () => renameMeeting(id) },
+    { label: "移到專案…", disabled: busy || S.recording?.id === id, fn: () => moveMeetingProject(id) },
     { label: "重新整理會議紀錄", disabled: busy || !S.data.transcript, fn: async () => {
       if (await confirmBox("重新整理會議紀錄？", "目前的紀錄（包含你編輯過的內容）會被取代。")) { await call("regenerate_notes", id); refresh(); }
     } },
@@ -679,9 +803,10 @@ $("#recModeBtn").addEventListener("click", (e) => {
 
 async function startRecording() {
   if (S.recording) return;
-  const m = await call("start_recording", S.recMode, S.recScreen, S.recDir);
+  const m = await call("start_recording", S.recMode, S.recScreen, "", S.activeProject);
   S.recording = { id: m.id, elapsed: 0, paused: false, levels: {} };
   recNotesLoaded = null;
+  recNotesDirty = false;
   $("#recGroup").classList.add("hidden");
   $("#recLive").classList.remove("hidden");
   await loadList();
@@ -693,7 +818,7 @@ async function stopRecording() {
   const id = S.recording.id;
   S.stopping = true;
   try {
-    await saveRecNotes();
+    if (recNotesDirty) await saveRecNotes();
     await call("stop_recording", true);
     await recordingEnded(id);
   } finally {
@@ -709,7 +834,9 @@ async function recordingEnded(id) {
   await loadList();
   await select(id, true);
 }
-$("#miniBtn").addEventListener("click", () => api.show_mini());
+$("#miniBtn").addEventListener("click", () => call("show_float"));
+$("#floatBtn").addEventListener("click", () => call("show_float"));
+$("#homeFloat").addEventListener("click", () => call("show_float"));
 $("#stopBtn").addEventListener("click", stopRecording);
 $("#sideStop").addEventListener("click", stopRecording);
 
@@ -730,12 +857,14 @@ async function addMark() {
 $("#markBtn").addEventListener("click", addMark);
 
 let recNotesLoaded = null;
+let recNotesDirty = false;
 function renderRecPanel(changed) {
   for (const id of ["#micMeter", "#sysMeter"])
     if (!$(id).children.length) $(id).innerHTML = "<i></i>".repeat(16);
   if (recNotesLoaded !== S.data.meeting.id) {
     $("#recNotes").value = S.data.meeting.user_notes || "";
     recNotesLoaded = S.data.meeting.id;
+    recNotesDirty = false;
   }
   renderRecMarks();
   updateRecUI();
@@ -787,7 +916,7 @@ document.addEventListener("click", async (e) => {
   const kind = b.dataset.kind, on = !S.recording.enabled?.[kind];
   S.recording.enabled = await call("set_audio_enabled", kind, on);
   updateAudioToggles(S.recording);
-  toast(`${AUDIO_NAMES[kind]}${on ? "已打開" : "已關掉，這段時間會錄成靜音"}`, 1600);
+  if (!IS_MINI) toast(`${AUDIO_NAMES[kind]}${on ? "已打開" : "已關掉，這段時間會錄成靜音"}`, 1600);
 });
 function setMeter(sel, level) {
   const bars = $(sel).children;
@@ -810,10 +939,11 @@ $("#recNotes").addEventListener("focus", (e) => {
   if (!e.target.value && S.recording) e.target.value = `[${fmt(S.recording.elapsed)}] `;
 });
 let notesTimer;
-$("#recNotes").addEventListener("input", () => { clearTimeout(notesTimer); notesTimer = setTimeout(saveRecNotes, 800); });
+$("#recNotes").addEventListener("input", () => { recNotesDirty = true; clearTimeout(notesTimer); notesTimer = setTimeout(saveRecNotes, 800); });
 async function saveRecNotes() {
   clearTimeout(notesTimer);
   if (!S.recording) return;
+  recNotesDirty = false;
   await api.update_meeting(S.recording.id, { user_notes: $("#recNotes").value });
 }
 
@@ -829,17 +959,35 @@ let tick = 0;
 async function poll() {
   try {
     const st = await api.state();
+    if (st.projects && (st.active_project !== S.activeProject || st.default_save_dir !== S.defaultSaveDir ||
+        JSON.stringify(st.projects) !== JSON.stringify(S.projects))) {
+      applyProjectsState(st);
+    }
     if (st.recording) {
+      const startedElsewhere = !S.recording || S.recording.id !== st.recording.id;
       S.recording = st.recording;
-      updateRecUI();
+      if (startedElsewhere) {
+        recNotesLoaded = null;
+        recNotesDirty = false;
+        $("#recGroup").classList.add("hidden");
+        $("#recLive").classList.remove("hidden");
+        await loadList();
+        await select(st.recording.id);
+      } else {
+        updateRecUI();
+        if (S.selected === st.recording.id && !recNotesDirty && document.activeElement !== $("#recNotes") &&
+            typeof st.recording.user_notes === "string" && $("#recNotes").value !== st.recording.user_notes) {
+          $("#recNotes").value = st.recording.user_notes;
+        }
+      }
     } else if (S.recording && !S.stopping) {
       await recordingEnded(S.recording.id);
     }
     if (st.meter) { setMeter("#homeMicMeter", st.meter.mic); setMeter("#homeSysMeter", st.meter.system); }
     if (++tick % 4 === 0) {
-      const before = JSON.stringify(S.meetings.map((m) => [m.id, m.status, m.progress, m.title, m.review_count]));
-      S.meetings = await api.list_meetings(S.query);
-      const after = JSON.stringify(S.meetings.map((m) => [m.id, m.status, m.progress, m.title, m.review_count]));
+      const before = JSON.stringify(S.meetings.map((m) => [m.id, m.status, m.progress, m.title, m.review_count, m.project_label]));
+      S.meetings = await api.list_meetings(S.query, S.projectFilter);
+      const after = JSON.stringify(S.meetings.map((m) => [m.id, m.status, m.progress, m.title, m.review_count, m.project_label]));
       if (before !== after) {
         renderList();
         if (!$("#home").classList.contains("hidden")) renderHomeRecent();
@@ -907,7 +1055,7 @@ async function showHome() {
   for (const id of ["#homeMicMeter", "#homeSysMeter"]) if (!$(id).children.length) $(id).innerHTML = "<i></i>".repeat(24);
   api.start_meter();
   renderHomeRecent();
-  renderHomeDir();
+  await loadProjects();
   checkEnv();
   const { settings: s, screen_source_name: name } = await api.get_settings();
   S.screenSource = s.screen_source;
@@ -923,21 +1071,40 @@ async function refreshHomeThumb() {
   $("#homeSourceThumb").src = url || "";
   $("#homeSourceThumb").classList.toggle("hidden", !url);
 }
-async function renderHomeDir() {
-  const def = await api.default_record_dir();
-  $("#homeDir").textContent = S.recDir || def;
-  $("#homeDir").title = S.recDir || def;
-  $("#homeDirReset").classList.toggle("hidden", !S.recDir);
+function activeSavePath() {
+  const proj = S.projects.find((p) => p.id === S.activeProject);
+  return proj?.dir || S.defaultSaveDir || "";
 }
-$("#homeDirPick").addEventListener("click", async () => {
-  const dir = await call("pick_folder", S.recDir);
-  if (!dir) return;
-  S.recDir = dir; localStorage.setItem("recDir", dir);
-  renderHomeDir();
+function renderHomeProjects() {
+  const sel = $("#homeProject");
+  if (!sel) return;
+  sel.innerHTML = `<option value="">預設資料夾</option>` +
+    S.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  sel.value = S.activeProject || "";
+  const proj = S.projects.find((p) => p.id === S.activeProject);
+  const dot = $("#homeProjDot");
+  if (dot) dot.style.background = proj?.color || "var(--accent)";
+  const dir = activeSavePath();
+  $("#homeDir").textContent = dir;
+  $("#homeDir").title = dir;
+  $("#homeDirPick").classList.toggle("hidden", !!S.activeProject);
+  $("#homeDirReset").classList.toggle("hidden", !!S.activeProject || !S.customDefaultSaveDir);
+}
+$("#homeProject").addEventListener("change", async (e) => {
+  applyProjectsState(await call("set_active_project", e.target.value));
 });
-$("#homeDirReset").addEventListener("click", () => {
-  S.recDir = ""; localStorage.removeItem("recDir");
-  renderHomeDir();
+$("#homeNewProject").addEventListener("click", () => openProjectModal(null, { setActiveDefault: true }));
+$("#homeManageProjects").addEventListener("click", () => showSettings("set-data"));
+$("#homeDirPick").addEventListener("click", async () => {
+  const dir = await call("pick_folder", S.defaultSaveDir);
+  if (!dir) return;
+  applyProjectsState(await call("set_default_save_dir", dir));
+  toast("已更新預設儲存資料夾");
+});
+$("#homeDirOpen").addEventListener("click", () => { const d = activeSavePath(); if (d) api.open_path(d); });
+$("#homeDirReset").addEventListener("click", async () => {
+  applyProjectsState(await call("set_default_save_dir", ""));
+  toast("已改回內建資料夾");
 });
 $("#homeSource").addEventListener("click", async () => {
   const picked = await pickSource();
@@ -1142,13 +1309,41 @@ async function showSettings(focus) {
         <div class="field"><label class="lbl">字幕大小（影片的 CC 字幕）</label><select id="cueSel">${[[14, "小"], [18, "中（預設）"], [24, "大"], [30, "特大"]].map(([v, l]) =>
           `<option value="${v}" ${v === S.cueSize ? "selected" : ""}>${l}</option>`).join("")}</select></div>
       </div>
-      <p class="help">也可以按 Ctrl＋加號／減號，或按住 Ctrl 滾動滑鼠滾輪；Ctrl＋0 還原。全螢幕時字幕會等比例放大。<br>側欄、影片分頁的右側欄、錄音時的筆記欄，都可以拖曳邊界調整大小，雙擊邊界還原。<br>有錄影的會議會多一個「影片」分頁，右側可以切換逐字稿、摘要、詳細；影片右上角可以開關字幕（C）、全螢幕（F）。</p>
+      <div class="field">${check("float_on_minimize", s.float_on_minimize, "主視窗縮到最小時自動顯示懸浮球")}</div>
+      <div class="field">${check("float_exclude_capture", s.float_exclude_capture, "錄影與分享螢幕時隱藏懸浮球（只有你自己看得到）")}</div>
+      <p class="help">開會切全螢幕或使用其他視窗時，可以點側欄或首頁的「懸浮球」縮成置頂圓點；拖曳可移動位置，點一下展開就能直接開始錄音／錄影。<br>也可以按 Ctrl＋加號／減號，或按住 Ctrl 滾動滑鼠滾輪；Ctrl＋0 還原。全螢幕時字幕會等比例放大。<br>側欄、影片分頁的右側欄、錄音時的筆記欄，都可以拖曳邊界調整大小，雙擊邊界還原。<br>有錄影的會議會多一個「影片」分頁，右側可以切換逐字稿、摘要、詳細；影片右上角可以開關字幕（C）、全螢幕（F）。</p>
     </section>
 
-    <section class="card" id="set-data"><h3>資料</h3>
-      <div class="field"><label class="lbl">會議預設存放的資料夾</label>
-        <div class="input-row">${text("data_dir", s.data_dir)}<button class="btn" id="openDataDir">開啟</button></div>
-        <p class="help">每場會議一個資料夾，名稱是「日期 時間 標題」。開始錄音前也可以在首頁改存到其他地方。</p></div>
+    <section class="card" id="set-data"><h3>資料與專案資料夾</h3>
+      <div class="field"><label class="lbl">預設儲存資料夾（未指定專案時的存檔位置）</label>
+        <div class="input-row">
+          <input type="text" id="setDefaultSaveDir" value="${esc(s.default_save_dir || "")}" placeholder="${esc(s.data_dir)}\\meetings">
+          <button class="btn" id="pickDefaultSaveDir">選擇</button>
+          <button class="btn" id="openDefaultSaveDir">開啟</button>
+          ${s.default_save_dir ? `<button class="btn" id="resetDefaultSaveDir">還原</button>` : ""}
+        </div>
+        <p class="help">設好之後每次錄音、匯入都會預設存到這裡，不用每次重選。</p></div>
+
+      <div class="field"><label class="lbl">專案資料夾（依專案分類存檔）</label>
+        <div class="project-list" id="setProjectList">${(s.projects || []).length
+          ? (s.projects || []).map((p) => `
+            <div class="project-item" data-pid="${esc(p.id)}">
+              <div class="project-item-info">
+                <div class="project-item-name"><span class="proj-dot" style="background:${esc(p.color || "#6db2a1")}"></span>${esc(p.name)}</div>
+                <div class="project-item-dir" title="${esc(p.dir)}">${esc(p.dir)}</div>
+              </div>
+              <button class="link" data-pact="open">開啟</button>
+              <button class="link" data-pact="edit">編輯</button>
+              <button class="link" style="color:var(--danger)" data-pact="del">刪除</button>
+            </div>`).join("")
+          : `<p class="muted" style="margin:4px 0 8px">還沒有建立專案。新增後就能在首頁與懸浮球一鍵切換存檔位置，側欄也可以依專案篩選。</p>`}
+        </div>
+        <button class="btn" id="setAddProject">＋ 新增專案</button>
+      </div>
+
+      <div class="field"><label class="lbl">會記程式資料夾（垃圾桶與內建預設位置）</label>
+        <div class="input-row">${text("data_dir", s.data_dir)}<button class="btn" id="pickDataDir">選擇</button><button class="btn" id="openDataDir">開啟</button></div>
+        <p class="help">每場會議一個資料夾，名稱是「日期 時間 標題」。</p></div>
       <div class="field">${check("check_updates", s.check_updates, "開啟時檢查 GitHub 上有沒有新版本")}</div>
     </section>`;
 
@@ -1167,6 +1362,54 @@ async function showSettings(focus) {
     if (b) showSettingsSection(b.dataset.sec);
   };
   $("#openDataDir").onclick = () => api.open_data_dir();
+  $("#pickDataDir").onclick = async () => {
+    const dir = await call("pick_folder", s.data_dir);
+    if (!dir) return;
+    await call("save_settings", { data_dir: dir });
+    await loadProjects();
+    await loadList();
+    updateTrashLabel();
+    showSettings("set-data");
+  };
+  $("#setDefaultSaveDir").onchange = async (e) => {
+    applyProjectsState(await call("set_default_save_dir", e.target.value.trim()));
+    toast("已儲存", 1200);
+    showSettings("set-data");
+  };
+  $("#pickDefaultSaveDir").onclick = async () => {
+    const dir = await call("pick_folder", s.default_save_dir || S.defaultSaveDir);
+    if (!dir) return;
+    applyProjectsState(await call("set_default_save_dir", dir));
+    toast("已更新預設儲存資料夾");
+    showSettings("set-data");
+  };
+  $("#openDefaultSaveDir").onclick = () => api.open_path(s.default_save_dir || S.defaultSaveDir);
+  if ($("#resetDefaultSaveDir")) {
+    $("#resetDefaultSaveDir").onclick = async () => {
+      applyProjectsState(await call("set_default_save_dir", ""));
+      toast("已還原為內建資料夾");
+      showSettings("set-data");
+    };
+  }
+  $("#setAddProject").onclick = async () => {
+    if (await openProjectModal(null, { setActiveDefault: false })) showSettings("set-data");
+  };
+  $("#setProjectList").onclick = async (e) => {
+    const b = e.target.closest("[data-pact]");
+    if (!b) return;
+    const pid = b.closest("[data-pid]").dataset.pid;
+    const proj = S.projects.find((x) => x.id === pid);
+    if (!proj) return;
+    if (b.dataset.pact === "open") api.open_path(proj.dir);
+    else if (b.dataset.pact === "edit") {
+      if (await openProjectModal(proj)) showSettings("set-data");
+    } else if (b.dataset.pact === "del") {
+      if (!await confirmBox(`刪除專案「${proj.name}」？`, "只會從清單移除，不會刪除硬碟上既有的會議資料夾。")) return;
+      applyProjectsState(await call("delete_project", pid));
+      await loadList();
+      showSettings("set-data");
+    }
+  };
   const saveModel = async (v) => { await call("save_settings", { llm_model: v }); toast("已儲存", 1200); };
   $("#modelSel").onchange = (e) => {
     const custom = e.target.value === "__custom";
@@ -1401,13 +1644,14 @@ function applyZoom(z, announce = false) {
   if (sel) sel.value = String(S.zoom);
 }
 document.addEventListener("wheel", (e) => {
-  if (!e.ctrlKey) return;
+  if (IS_MINI || !e.ctrlKey) return;
   e.preventDefault();
   applyZoom(S.zoom + (e.deltaY < 0 ? 0.1 : -0.1), true);
 }, { passive: false });
 
 // ---------- 快捷鍵 ----------
 document.addEventListener("keydown", (e) => {
+  if (IS_MINI) return;
   if (e.ctrlKey && !e.shiftKey && (e.key === "=" || e.key === "+")) { e.preventDefault(); applyZoom(S.zoom + 0.1, true); return; }
   if (e.ctrlKey && !e.shiftKey && e.key === "-") { e.preventDefault(); applyZoom(S.zoom - 0.1, true); return; }
   if (e.ctrlKey && !e.shiftKey && e.key === "0") { e.preventDefault(); applyZoom(1, true); return; }
@@ -1425,38 +1669,446 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// ---------- 錄音中的小視窗 ----------
+// ---------- 懸浮球與控制卡片 ----------
+const MINI_CARD_W = 300;
+
+function bindMiniDrag(el, { onClick = null, allowButtons = false, onDrop = null } = {}) {
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (!allowButtons && e.target.closest("button,input,select,label")) return;
+    const pid = e.pointerId;
+    const sx = e.screenX, sy = e.screenY;
+    let dragging = false;
+    let pending = false;
+    let beginPromise = null;
+    let movePromise = null;
+    el.setPointerCapture(pid);
+
+    const onMove = (ev) => {
+      if (!dragging) {
+        if (Math.hypot(ev.screenX - sx, ev.screenY - sy) < 5) return;
+        dragging = true;
+        document.body.classList.add("mini-dragging");
+        beginPromise = api.mini_drag_begin();
+      }
+      if (pending) return;
+      pending = true;
+      requestAnimationFrame(async () => {
+        try {
+          if (beginPromise) await beginPromise;
+          if (dragging) {
+            movePromise = api.mini_drag_move();
+            await movePromise;
+          }
+        } finally {
+          pending = false;
+        }
+      });
+    };
+    const finish = async () => {
+      const wasDrag = dragging;
+      dragging = false;
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onCancel);
+      if (el.hasPointerCapture(pid)) el.releasePointerCapture(pid);
+      if (wasDrag) {
+        try {
+          if (beginPromise) await beginPromise;
+          if (movePromise) await movePromise;
+          await api.mini_drag_move();  // 停在放開滑鼠的位置
+          await api.mini_drag_end();
+        } finally {
+          document.body.classList.remove("mini-dragging");
+        }
+        if (onDrop) onDrop();
+      }
+      return wasDrag;
+    };
+    const onUp = async () => {
+      const wasDrag = await finish();
+      if (!wasDrag && onClick) onClick();
+    };
+    const onCancel = () => { finish(); };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onCancel);
+  });
+}
+
 async function initMini() {
+  document.body.style.zoom = 1;
   document.body.classList.add("mini-mode");
   $("#app").classList.add("hidden");
-  $("#mini").classList.remove("hidden");
-  $("#miniMeter").innerHTML = "<i></i>".repeat(10);
-  let paused = false;
-  const tickMini = async () => {
-    const st = await api.state();
-    const r = st.recording;
-    if (!r) return;
-    S.recording = r;
-    paused = r.paused;
-    $("#miniTimer").textContent = fmt(r.elapsed);
-    $("#mini").classList.toggle("paused", r.paused);
-    $("#miniPause").classList.toggle("is-paused", r.paused);
-    setMeter("#miniMeter", Math.max(r.levels?.mic || 0, r.levels?.system || 0));
+  const root = $("#mini");
+  root.classList.remove("hidden");
+  for (const id of ["#miniIdleMic", "#miniIdleSys", "#miniRecMic", "#miniRecSys"]) $(id).innerHTML = "<i></i>".repeat(12);
+
+  let expanded = new URLSearchParams(location.search).get("collapsed") !== "1";
+  let anchor = "right", vAnchor = "top";
+  let busy = false, starting = false, toggling = false, fitting = false;
+  let pick = null;  // null｜"screen"｜"project"：卡片內正在選哪一項
+  let screenSource = null, screenName = "";
+  let recId = null;
+  let msgTimer = null, blurTimer = null;
+  // 每次在這裡展開／縮回都加一：在那之前送出的 state() 回應不能把展開狀態蓋回去
+  let viewSeq = 0;
+  // 調整視窗大小的呼叫一個接一個送，展開、縮回、配合內容調高度不會互相打架
+  let sizeQueue = Promise.resolve();
+
+  const shortSource = (name) => String(name || "").split("　")[0] || "主螢幕";
+  const syncPrefs = () => {
+    S.recMode = localStorage.getItem("recMode") || "both";
+    S.recScreen = localStorage.getItem("recScreen") === "1";
+  };
+  window.addEventListener("storage", () => { syncPrefs(); render(); });
+
+  const msg = (text, err = false, ms = 2400) => {
+    const el = $("#miniMsg");
+    el.textContent = text;
+    el.classList.toggle("err", err);
+    el.classList.remove("hidden");
+    clearTimeout(msgTimer);
+    msgTimer = setTimeout(() => el.classList.add("hidden"), ms);
+  };
+
+  // ---- 視窗大小跟著卡片內容走 ----
+  const measure = () => {
+    const card = $("#miniCard");
+    const hidden = card.classList.contains("hidden");
+    if (hidden) { card.style.visibility = "hidden"; card.style.position = "absolute"; card.classList.remove("hidden"); }
+    const h = Math.ceil(card.getBoundingClientRect().height);
+    if (hidden) { card.classList.add("hidden"); card.style.visibility = ""; card.style.position = ""; }
+    return h;
+  };
+  const resizeTo = (exp, h = 0) => {
+    const run = sizeQueue.then(() => api.set_mini_expanded(exp, MINI_CARD_W, h)).then((res) => {
+      if (res) {
+        anchor = res.anchor || anchor;
+        vAnchor = res.v_anchor || vAnchor;
+      }
+      return res;
+    });
+    sizeQueue = run.catch(() => {});
+    return run;
+  };
+  // 跟視窗目前的實際大小比，不記快取：別處改了視窗大小或上次沒調成，下一輪都會補正
+  const fit = async () => {
+    if (!expanded || fitting || toggling) return;
+    const h = measure();
+    if (Math.abs(h - window.innerHeight) <= 1 && Math.abs(MINI_CARD_W - window.innerWidth) <= 1) return;
+    fitting = true;
+    try {
+      await resizeTo(true, h);
+    } catch {
+      // 下一次畫面更新會再試
+    } finally {
+      fitting = false;
+    }
+  };
+
+  // ---- 畫面 ----
+  const renderIdle = () => {
+    for (const b of document.querySelectorAll("#miniModeSeg button")) b.classList.toggle("active", b.dataset.mode === S.recMode);
+    $("#miniScreenChk").checked = S.recScreen;
+    $("#miniScreenRow").classList.toggle("off", !S.recScreen);
+    $("#miniSrcName").textContent = S.recScreen ? shortSource(screenName) : "不錄";
+    $("#miniSrcBtn").title = S.recScreen ? `錄影畫面：${screenName || "主螢幕"}（按一下換）` : "按一下開始同時錄製螢幕";
+    $("#miniStartLabel").textContent = S.recScreen ? "開始錄影" : "開始錄音";
+    $("#miniStartRec").title = `${S.recScreen ? "錄音並錄製螢幕" : "開始錄音"}（Ctrl+Shift+R）`;
+    const proj = S.projects.find((p) => p.id === S.activeProject);
+    $("#miniProjName").textContent = proj?.name || "預設資料夾";
+    $("#miniProjDot").style.background = proj?.color || "var(--text-3)";
+    $("#miniProjBtn").title = `存到：${proj?.dir || S.defaultSaveDir || ""}（按一下換專案）`;
+    for (const el of document.querySelectorAll("#miniIdle .mini-level"))
+      el.classList.toggle("gone", S.recMode !== "both" && el.dataset.kind !== S.recMode);
+  };
+  const renderRec = (r) => {
+    const t = fmt(r.elapsed);
+    $("#miniTimer").textContent = t;
+    $("#miniDotTime").textContent = t;
+    $("#miniState").textContent = r.paused ? "已暫停" : "錄音中";
+    const pb = $("#miniPauseBtn");
+    if (pb.dataset.paused !== String(r.paused)) {
+      pb.dataset.paused = String(r.paused);
+      pb.innerHTML = r.paused ? `<span class="ico play"></span>繼續` : `<span class="ico pause"></span>暫停`;
+    }
+    const proj = $("#miniRecProj");
+    proj.classList.toggle("hidden", !r.project_name);
+    proj.lastElementChild.textContent = r.project_name || "";
+    proj.firstElementChild.style.background = S.projects.find((p) => p.id === r.project)?.color || "var(--text-3)";
+    proj.title = r.project_name ? `存到專案：${r.project_name}` : "";
+    const scr = $("#miniRecScreen");
+    const bad = r.screen && !r.screen_ok;
+    scr.classList.toggle("hidden", !r.screen);
+    scr.classList.toggle("bad", bad);
+    scr.lastElementChild.textContent = bad ? "螢幕錄影中斷" : shortSource(r.screen_name);
+    scr.title = bad ? `螢幕錄影中斷：${r.screen_name || ""}` : `同時錄製螢幕：${r.screen_name || ""}`;
+    $("#miniChips").classList.toggle("hidden", !r.project_name && !r.screen);
+    $("#miniMarkCount").textContent = r.bookmarks_count ? String(r.bookmarks_count) : "";
+    setMeter("#miniRecMic", r.levels?.mic);
+    setMeter("#miniRecSys", r.levels?.system);
     updateAudioToggles(r);
   };
-  $("#miniPause").onclick = async () => { await api[paused ? "resume_recording" : "pause_recording"](); tickMini(); };
+  const render = () => {
+    const r = S.recording;
+    const isRec = !!r;
+    if (isRec) pick = null;
+    root.classList.toggle("is-rec", isRec);
+    root.classList.toggle("paused", !!r?.paused);
+    root.classList.toggle("is-busy", busy);
+    root.classList.toggle("anchor-right", anchor === "right");
+    root.classList.toggle("anchor-bottom", vAnchor === "bottom");
+    $("#miniDot").classList.toggle("hidden", expanded);
+    $("#miniCard").classList.toggle("hidden", !expanded);
+    $("#miniHeadIdle").classList.toggle("hidden", isRec);
+    $("#miniHeadRec").classList.toggle("hidden", !isRec);
+    $("#miniBusy").classList.toggle("hidden", !busy);
+    $("#miniIdle").classList.toggle("hidden", isRec || !!pick);
+    $("#miniPick").classList.toggle("hidden", isRec || !pick);
+    $("#miniRec").classList.toggle("hidden", !isRec);
+    $("#miniDot").title = isRec
+      ? `${r.paused ? "已暫停" : "錄音中"} ${fmt(r.elapsed)}｜點一下打開控制，拖曳可移動`
+      : busy ? "背景轉錄中｜點一下開始新的錄音，拖曳可移動" : "點一下開始錄音，拖曳可移動";
+    if (isRec) renderRec(r); else renderIdle();
+    if (expanded) requestAnimationFrame(fit);
+  };
+
+  // ---- 展開／縮回 ----
+  const expand = async () => {
+    if (expanded || toggling) return;
+    toggling = true;
+    viewSeq++;
+    try {
+      render();
+      const res = await resizeTo(true, measure());
+      expanded = !!(res?.expanded ?? true);
+    } finally {
+      toggling = false;
+      viewSeq++;
+    }
+    render();
+    window.focus();
+  };
+  const collapse = async () => {
+    if (!expanded || toggling) return;
+    toggling = true;
+    viewSeq++;
+    expanded = false;
+    pick = null;
+    render();  // 先換成圓點再縮視窗，縮的那一下不會看到被裁掉的卡片
+    try {
+      await resizeTo(false);
+    } finally {
+      toggling = false;
+      viewSeq++;
+    }
+    render();
+  };
+  // 點到其他視窗（回到會議）就自動縮回圓點；當下正在拖曳或開始錄音的話，做完再檢查一次
+  const autoCollapse = () => {
+    if (expanded && !starting && !toggling && !document.hasFocus() && !document.body.classList.contains("mini-dragging")) collapse();
+  };
+  window.addEventListener("blur", () => {
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(autoCollapse, 150);
+  });
+  window.addEventListener("focus", () => clearTimeout(blurTimer));
+
+  // ---- 卡片內的選單 ----
+  const option = (i, title, sub, active, color) => `<button class="mini-opt ${active ? "active" : ""}" data-i="${i}">
+      ${color ? `<span class="proj-dot" style="background:${esc(color)}"></span>` : ""}
+      <span class="mini-opt-main"><span class="mini-opt-title" title="${esc(title)}">${esc(title)}</span>${sub ? `<span class="mini-opt-sub" title="${esc(sub)}">${esc(sub)}</span>` : ""}</span>
+      <span class="ico check"></span></button>`;
+  let pickItems = [];
+  const openPick = async (kind) => {
+    pick = kind;
+    const list = $("#miniPickList");
+    $("#miniPickTitle").textContent = kind === "screen" ? "要錄哪個畫面" : "存到哪個專案";
+    if (kind === "project") {
+      pickItems = [{ id: "", name: "預設資料夾", sub: S.defaultSaveDir, color: "var(--text-3)" },
+        ...S.projects.map((p) => ({ id: p.id, name: p.name, sub: p.dir, color: p.color || "var(--accent)" }))];
+      list.innerHTML = pickItems.map((x, i) => option(i, x.name, x.sub, x.id === (S.activeProject || ""), x.color)).join("")
+        + (S.projects.length ? "" : `<div class="mini-pick-empty">還沒有專案。可以在主視窗首頁按「新增專案」，之後就能在這裡直接切換。</div>`);
+      render();
+      return;
+    }
+    list.innerHTML = `<div class="mini-pick-empty">讀取螢幕與視窗…</div>`;
+    render();
+    const { monitors, windows } = await api.screen_sources();
+    if (pick !== "screen") return;
+    const cur = screenSource || { kind: "monitor", index: 0 };
+    pickItems = [
+      ...monitors.map((m) => ({ src: { kind: "monitor", index: m.index }, title: shortSource(m.name), sub: `${m.width}×${m.height}`,
+                                active: cur.kind === "monitor" && cur.index === m.index })),
+      ...windows.map((w) => ({ src: { kind: "window", hwnd: w.hwnd, title: w.title, exe: w.exe }, title: w.title,
+                               sub: w.exe.replace(/\.exe$/i, "") + (w.minimized ? "・已縮到最小" : ""), active: false })),
+    ];
+    // 同程式、同標題的視窗可能有好幾個：先比視窗代碼，找不到（例如重開過）才比程式與標題
+    if (cur.kind === "window") {
+      const wins = pickItems.slice(monitors.length);
+      const hit = wins.find((x) => cur.hwnd && x.src.hwnd === cur.hwnd)
+        || wins.find((x) => x.src.exe === cur.exe && x.src.title === cur.title);
+      if (hit) hit.active = true;
+    }
+    const nMon = monitors.length;
+    list.innerHTML = `<div class="mini-pick-sec">整個螢幕</div>`
+      + pickItems.slice(0, nMon).map((x, i) => option(i, x.title, x.sub, x.active)).join("")
+      + `<div class="mini-pick-sec">單一視窗</div>`
+      + (pickItems.slice(nMon).map((x, i) => option(i + nMon, x.title, x.sub, x.active)).join("")
+         || `<div class="mini-pick-empty">沒有可以錄的視窗</div>`);
+    render();
+  };
+  const closePick = () => { pick = null; render(); };
+  $("#miniPickBack").onclick = closePick;
+  $("#miniPickList").onclick = async (e) => {
+    const b = e.target.closest("[data-i]");
+    if (!b) return;
+    const x = pickItems[+b.dataset.i];
+    if (pick === "project") {
+      const res = await api.set_active_project(x.id);
+      S.projects = res.projects || [];
+      S.activeProject = res.active_project || "";
+      S.defaultSaveDir = res.default_save_dir || "";
+    } else {
+      screenName = await api.set_screen_source(x.src);
+      screenSource = x.src;
+    }
+    closePick();
+  };
+
+  // ---- 錄音 ----
+  const start = async () => {
+    if (S.recording || starting) return;
+    syncPrefs();
+    starting = true;
+    $("#miniStartRec").disabled = true;
+    try {
+      await api.start_recording(S.recMode, S.recScreen, "", S.activeProject);
+      await tick();
+    } catch (e) {
+      msg(e?.message || String(e), true, 4000);
+      if (expanded) api.start_meter();  // 開始錄音時會先停掉音量條，沒錄成要接回來
+    } finally {
+      starting = false;
+      $("#miniStartRec").disabled = false;
+    }
+    autoCollapse();
+  };
+  // 輸入框裡的重點存進這場會議；存成功才清掉，沒存到就留著
+  const saveNote = async () => {
+    const input = $("#miniNoteIn");
+    const text = input.value.trim();
+    if (!text) return true;
+    try {
+      if (!(await api.append_recording_note(text))) return false;
+      if (input.value.trim() === text) input.value = "";
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const stop = async () => {
+    if (!S.recording) return;
+    const pending = $("#miniNoteIn").value.trim();
+    const noteSaved = await saveNote();
+    await api.stop_recording(true);
+    await tick();
+    if (!noteSaved) msg(`這行重點沒存到，請到主視窗補上：${pending}`, true, 8000);
+    else if (expanded) msg("已停止，正在背景轉錄", false, 2200);
+  };
+
+  const tick = async () => {
+    const seq = viewSeq;
+    const st = await api.state();
+    busy = !!st.job;
+    if (st.screen_source_name) screenName = st.screen_source_name;
+    if (st.screen_source) screenSource = st.screen_source;
+    if (st.projects) {
+      S.projects = st.projects;
+      S.activeProject = st.active_project || "";
+      S.defaultSaveDir = st.default_save_dir || "";
+    }
+    if (!toggling && seq === viewSeq) {
+      if (typeof st.mini_expanded === "boolean") expanded = st.mini_expanded;
+      anchor = st.mini_anchor || anchor;
+      vAnchor = st.mini_v_anchor || vAnchor;
+    }
+    S.recording = st.recording;
+    // 換了一場會議（或錄完了），上一場沒送出的重點不能帶過去
+    const rid = st.recording?.id || null;
+    if (rid !== recId) {
+      recId = rid;
+      $("#miniNoteIn").value = "";
+    }
+    if (!S.recording && st.meter) {
+      setMeter("#miniIdleMic", st.meter.mic);
+      setMeter("#miniIdleSys", st.meter.system);
+    }
+    render();
+  };
+
+  bindMiniDrag($("#miniDot"), { allowButtons: true, onClick: expand });
+  bindMiniDrag($("#miniHead"), { onDrop: autoCollapse });
+
+  $("#miniModeSeg").onclick = (e) => {
+    const b = e.target.closest("[data-mode]");
+    if (!b) return;
+    S.recMode = b.dataset.mode;
+    localStorage.setItem("recMode", S.recMode);
+    render();
+  };
+  const setScreen = (on) => {
+    S.recScreen = on;
+    localStorage.setItem("recScreen", on ? "1" : "0");
+    render();
+  };
+  $("#miniScreenChk").onchange = (e) => setScreen(e.target.checked);
+  $("#miniSrcBtn").onclick = () => (S.recScreen ? openPick("screen") : setScreen(true));
+  $("#miniProjBtn").onclick = () => openPick("project");
+  $("#miniStartRec").onclick = start;
+  $("#miniPauseBtn").onclick = async () => {
+    await api[S.recording?.paused ? "resume_recording" : "pause_recording"]();
+    tick();
+  };
   $("#miniMark").onclick = async () => {
     await api.add_bookmark("");
-    $("#miniMark").classList.add("flash-once");
-    setTimeout(() => $("#miniMark").classList.remove("flash-once"), 600);
+    const b = $("#miniMark");
+    b.classList.add("flash");
+    setTimeout(() => b.classList.remove("flash"), 600);
+    tick();
   };
-  $("#miniStop").onclick = () => api.stop_recording(true);
-  $("#miniExpand").onclick = () => api.close_mini();
-  document.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && e.key.toLowerCase() === "b") { e.preventDefault(); $("#miniMark").click(); }
+  $("#miniNoteIn").addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter" || e.isComposing || !S.recording || !e.target.value.trim()) return;
+    e.preventDefault();
+    if (await saveNote()) msg("已記下，存在這場會議的筆記裡", false, 1600);
+    else msg("沒存到：錄音可能已經停止", true, 3000);
   });
-  tickMini();
-  setInterval(tickMini, 500);
+  $("#miniStop").onclick = stop;
+  $("#miniOpenMain").onclick = () => api.close_mini(true);
+  $("#miniCollapse").onclick = collapse;
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && expanded) {
+      e.preventDefault();
+      if (pick) closePick(); else collapse();
+    } else if ((e.key === "Enter" || e.key === " ") && !expanded && document.activeElement === $("#miniDot")) {
+      e.preventDefault();
+      expand();
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      if (S.recording) stop(); else start();
+    } else if (e.ctrlKey && e.key.toLowerCase() === "b" && S.recording) {
+      e.preventDefault();
+      $("#miniMark").click();
+    }
+  });
+
+  render();
+  const loop = async () => {
+    try { await tick(); } finally { setTimeout(loop, 500); }
+  };
+  await loop();
 }
 
 async function checkUpdate() {
@@ -1471,12 +2123,27 @@ async function checkUpdate() {
 // ---------- 啟動 ----------
 async function init() {
   api = window.pywebview.api;
+  if (new URLSearchParams(location.search).has("mini")) return initMini();
   document.body.style.zoom = S.zoom;
   document.documentElement.style.setProperty("--cue-size", `${S.cueSize}px`);
   restoreSizes();
-  if (new URLSearchParams(location.search).has("mini")) return initMini();
-  if (new URLSearchParams(location.search).has("dev")) $("#miniBtn").classList.add("hidden");
+  if (new URLSearchParams(location.search).has("dev")) {
+    $("#miniBtn").classList.add("hidden");
+    $("#floatBtn").classList.add("hidden");
+    $("#homeFloat").classList.add("hidden");
+  }
+  window.addEventListener("storage", (e) => {
+    if (e.key === "recMode") { S.recMode = localStorage.getItem("recMode") || "both"; renderHomeMode(); }
+    else if (e.key === "recScreen") {
+      S.recScreen = localStorage.getItem("recScreen") === "1";
+      $("#homeScreen").checked = S.recScreen;
+      $("#homeSource").disabled = !S.recScreen;
+      updateRecTooltip();
+      refreshHomeThumb();
+    }
+  });
   S.templates = await api.templates();
+  await loadProjects();
   const st = await api.state();
   if (st.recording) {
     S.recording = st.recording;
