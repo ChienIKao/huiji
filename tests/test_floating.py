@@ -142,6 +142,18 @@ class FloatingApiTests(unittest.TestCase):
                     show=True,
                 )
 
+    def test_float_window_has_no_title_so_chrome_skips_it_when_sharing(self):
+        # Chrome 選擇分享視窗時會列出所有有標題的視窗，依序抓縮圖；輪到不讓人擷取的懸浮球會卡到逾時，
+        # 其他視窗的縮圖都出不來
+        for collapsed in (True, False):
+            with self.subTest(collapsed=collapsed), tempfile.TemporaryDirectory() as temp:
+                api = self._make_api(temp)
+                with patch("huiji.api.webview.create_window", return_value=_FakeWindow(hwnd=200)) as create_win, \
+                        patch.object(floating, "configure_floating_window", return_value=("right", "top")), \
+                        patch.object(api, "start_meter"):
+                    api.show_mini(collapsed=collapsed, stay_open=True)
+                self.assertEqual(create_win.call_args.args[0], "")
+
     def test_expand_and_drag_save_dot_position(self):
         with tempfile.TemporaryDirectory() as temp:
             api = self._make_api(temp)

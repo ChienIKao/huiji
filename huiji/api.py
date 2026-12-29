@@ -347,8 +347,9 @@ class Api:
             width, height = floating.REC_CARD_SIZE if self._recorder else floating.IDLE_CARD_SIZE
         url = f"{self._url}?mini=1&collapsed={'1' if collapsed else '0'}"
         # 先以 hidden=True 建立，在 UI 執行緒套好不佔工作列、圓形裁切與正確位置後再顯示，避免閃爍
+        # 標題留空：Chrome 的分享清單只列有標題的視窗，列出不讓人擷取的懸浮球會卡住其他視窗的縮圖
         mini = webview.create_window(
-            "會記・懸浮球", url, js_api=self, width=width, height=height,
+            "", url, js_api=self, width=width, height=height,
             min_size=(48, 48), x=0, y=0, hidden=True, resizable=False, frameless=True,
             shadow=False, easy_drag=False, on_top=True, background_color="#212226",
         )
